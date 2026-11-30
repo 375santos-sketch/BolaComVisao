@@ -32,7 +32,7 @@ import {
   CLUB_LIBRARY_KIND,
   hashData
 } from '../lib/recordSync';
-import { PrivateKind, extractPrivateRecords } from '../lib/privateRecords';
+import { PRIVATE_KINDS, PrivateKind, extractPrivateRecords } from '../lib/privateRecords';
 import { legacySyncedKey, syncedKeyFor } from '../lib/deviceCache';
 import { isSuspiciousMassDelete } from '../lib/destructiveActions';
 
@@ -612,25 +612,108 @@ export function subscribeToClubCloud(
 // no reads; a refused write never stops the saving of the records (its own batches, after them).
 
 const PRIVATE_TTL = 10 * 60 * 1000;
-let privateSwitch: { at: number; clubs: string[] } | null = null;
+// clubs: double writing on (F3.4); reading: the app reads the private copies (F3.5, only where writing is on)
+let privateSwitch: { at: number; clubs: string[]; reading: string[] } | null = null;
+
+const clubList = (v: unknown) => (Array.isArray(v) ? v.filter((c): c is string => typeof c === 'string') : []);
+
+async function readPrivateSwitch(fresh: boolean) {
+  if (!fresh && privateSwitch && Date.now() - privateSwitch.at < PRIVATE_TTL) return privateSwitch;
+  const snap = await getDoc(doc(db, 'system', 'dadosPrivados'));
+  const data = snap.exists() ? snap.data() : {};
+  const clubs = clubList(data?.clubesLigados);
+  // Reading needs the copies kept up to date: a club only reads where the double writing is on
+  const reading = clubList(data?.clubesLeitura).filter((c) => clubs.includes(c));
+  privateSwitch = { at: Date.now(), clubs, reading };
+  return privateSwitch;
+}
 
 /** The clubs where the private records are kept (read again every 10 minutes). */
 export async function privateDataClubs(fresh = false): Promise<string[]> {
-  if (!fresh && privateSwitch && Date.now() - privateSwitch.at < PRIVATE_TTL) return privateSwitch.clubs;
-  const snap = await getDoc(doc(db, 'system', 'dadosPrivados'));
-  const list = snap.exists() ? (snap.data()?.clubesLigados as unknown) : [];
-  const clubs = Array.isArray(list) ? list.filter((c): c is string => typeof c === 'string') : [];
-  privateSwitch = { at: Date.now(), clubs };
+  return (await readPrivateSwitch(fresh)).clubs;
+}
+
+/** F3.5 — The clubs where the app reads the private records (system/dadosPrivados.clubesLeitura, off by default). */
+export async function privateReadClubs(fresh = false): Promise<string[]> {
+  return (await readPrivateSwitch(fresh)).reading;
+}
+
+/** The platform Administrator switches the private records on or off for a club (off also stops the reading). */
+export async function setPrivateDataClub(clubId: string, on: boolean): Promise<string[]> {
+  const now = await readPrivateSwitch(true);
+  const clubs = on ? [...new Set([...now.clubs, clubId])] : now.clubs.filter((c) => c !== clubId);
+  const reading = now.reading.filter((c) => clubs.includes(c));
+  await setDoc(doc(db, 'system', 'dadosPrivados'), {
+    clubesLigados: clubs,
+    clubesLeitura: reading,
+    updatedAt: Date.now()
+  });
+  privateSwitch = { at: Date.now(), clubs, reading };
   return clubs;
 }
 
-/** The platform Administrator switches the private records on or off for a club. */
-export async function setPrivateDataClub(clubId: string, on: boolean): Promise<string[]> {
-  const now = await privateDataClubs(true);
-  const clubs = on ? [...new Set([...now, clubId])] : now.filter((c) => c !== clubId);
-  await setDoc(doc(db, 'system', 'dadosPrivados'), { clubesLigados: clubs, updatedAt: Date.now() });
-  privateSwitch = { at: Date.now(), clubs };
-  return clubs;
+/** F3.5 — The platform Administrator switches the reading of the private records on or off (needs writing on). */
+export async function setPrivateReadClub(clubId: string, on: boolean): Promise<string[]> {
+  const now = await readPrivateSwitch(true);
+  if (on && !now.clubs.includes(clubId)) throw new Error('Ligue primeiro a cópia separada dos dados privados.');
+  const reading = on ? [...new Set([...now.reading, clubId])] : now.reading.filter((c) => c !== clubId);
+  await setDoc(doc(db, 'system', 'dadosPrivados'), {
+    clubesLigados: now.clubs,
+    clubesLeitura: reading,
+    updatedAt: Date.now()
+  });
+  privateSwitch = { at: Date.now(), clubs: now.clubs, reading };
+  return reading;
+}
+
+/**
+ * F3.5 — Listens to the private records of these teams (the rules let a member read only the teams it works with,
+ * so the query always names them, in groups of 30). Gives the live records; deleted ones are left out, so the
+ * sport profile's values stay for them (see joinPrivateKeepingProfile).
+ */
+export function subscribeToPrivateRecords(
+  workspaceId: string,
+  teamIds: string[],
+  onChange: (records: Map<string, LocalRecord>) => void
+): Unsubscribe {
+  const ws = cleanWorkspaceId(workspaceId);
+  const ids = [...new Set(teamIds.filter((t) => t && t !== '*'))];
+  if (!ids.length) {
+    onChange(new Map());
+    return () => {};
+  }
+  const parts: Array<Map<string, LocalRecord> | null> = [];
+  const unsubs: Unsubscribe[] = [];
+  for (let i = 0; i < ids.length; i += IN_LIMIT) {
+    const index = parts.push(null) - 1;
+    const q = query(collection(db, 'club_workspace', ws, 'private'), where('teamId', 'in', ids.slice(i, i + IN_LIMIT)));
+    unsubs.push(
+      onSnapshot(
+        q,
+        (snap) => {
+          const records = new Map<string, LocalRecord>();
+          snap.forEach((d) => {
+            const r = d.data() as Record<string, unknown>;
+            if (r.deleted === true || !PRIVATE_KINDS.includes(r.kind as PrivateKind)) return;
+            if (typeof r.teamId !== 'string' || typeof r.entityId !== 'string' || !r.data) return;
+            records.set(d.id, {
+              kind: r.kind as never,
+              teamId: r.teamId,
+              entityId: r.entityId,
+              data: r.data as Record<string, unknown>
+            });
+          });
+          parts[index] = records;
+          if (parts.some((p) => p === null)) return;
+          const all = new Map<string, LocalRecord>();
+          parts.forEach((p) => p!.forEach((r, id) => all.set(id, r)));
+          onChange(all);
+        },
+        (err) => console.warn('Dados privados: leitura indisponível.', (err as { code?: string }).code || err.message)
+      )
+    );
+  }
+  return () => unsubs.forEach((u) => u());
 }
 
 const privateSyncedKey = (ws: string) => `bcv_priv_synced_${ws}`;

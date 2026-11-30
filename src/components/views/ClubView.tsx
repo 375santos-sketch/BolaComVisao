@@ -82,13 +82,19 @@ export const ClubView: React.FC<ClubViewProps> = ({
   }, [isAdmin, careerClub]);
   // F3.2: the platform Administrator switches the athletes' private copies on for this club (test clubs first)
   const [privateOn, setPrivateOn] = useState<boolean | null>(null);
+  // F3.5: and switches on the reading of those copies (the app shows the private data from them)
+  const [privateReadOn, setPrivateReadOn] = useState<boolean | null>(null);
   useEffect(() => {
     if (!isAdmin) return;
     let gone = false;
     import('../../services/clubCloud')
-      .then((m) => m.privateDataClubs(true))
+      .then(async (m) => [await m.privateDataClubs(true), await m.privateReadClubs()] as const)
       .then(
-        (list) => !gone && setPrivateOn(list.includes(careerClub)),
+        ([list, reading]) => {
+          if (gone) return;
+          setPrivateOn(list.includes(careerClub));
+          setPrivateReadOn(reading.includes(careerClub));
+        },
         () => !gone && setPrivateOn(null)
       );
     return () => {
@@ -110,8 +116,28 @@ export const ClubView: React.FC<ClubViewProps> = ({
       const m = await import('../../services/clubCloud');
       const list = await m.setPrivateDataClub(careerClub, next);
       setPrivateOn(list.includes(careerClub));
+      setPrivateReadOn((await m.privateReadClubs()).includes(careerClub));
     } catch {
       window.alert('Não foi possível mudar (sem ligação?).');
+    }
+  };
+  const togglePrivateRead = async () => {
+    const next = !privateReadOn;
+    if (
+      next &&
+      !window.confirm(
+        'Ler os dados privados (F3.5) neste clube? A app passa a mostrar os contactos, a saúde, as avaliações, as ' +
+          'notas e os objetivos a partir da cópia separada. Cada papel só muda o que pode escrever: uma mudança que ' +
+          'o papel não escreve é desfeita, com um aviso. Nada é apagado e pode desligar a qualquer momento.'
+      )
+    )
+      return;
+    try {
+      const m = await import('../../services/clubCloud');
+      const reading = await m.setPrivateReadClub(careerClub, next);
+      setPrivateReadOn(reading.includes(careerClub));
+    } catch (err) {
+      window.alert((err as Error).message || 'Não foi possível mudar (sem ligação?).');
     }
   };
   const toggleCareer = async () => {
@@ -278,7 +304,19 @@ export const ClubView: React.FC<ClubViewProps> = ({
                   ? 'Toque para desligar (a cópia separada deixa de ser atualizada; nada é apagado)'
                   : 'Toque para ligar só em clubes de teste (F3: cópia separada; o staff deixa de ver)',
                 run: togglePrivate
-              }
+              },
+              ...(privateOn
+                ? [
+                    {
+                      icon: 'database' as IconName,
+                      title: `Ler os dados privados (teste): ${privateReadOn ? 'ligado' : 'desligado'} neste clube`,
+                      detail: privateReadOn
+                        ? 'Toque para desligar (a app volta a mostrar a ficha do atleta; nada é apagado)'
+                        : 'Toque para ligar (F3.5: a app mostra os dados privados a partir da cópia separada)',
+                      run: togglePrivateRead
+                    }
+                  ]
+                : [])
             ]
           : []),
         ...(isAdmin && onOpenMainMigration

@@ -224,3 +224,49 @@ describe('F3.2 — dupla escrita das cópias privadas', () => {
     await expect(cloud.setPrivateDataClub(ORG, false)).rejects.toMatchObject({ code: 'permission-denied' });
   });
 });
+
+describe('F3.5 — ler as cópias privadas', () => {
+  const firstRead = (org: string, teams: string[]) =>
+    new Promise<Map<string, { kind: string; data: Record<string, unknown> }>>((resolve, reject) => {
+      const stop = cloud.subscribeToPrivateRecords(org, teams, (records) => {
+        stop();
+        resolve(records as never);
+      });
+      setTimeout(() => reject(new Error('sem resposta')), 10_000);
+    });
+
+  it('is off by default, and a club only reads where the copies are kept', async () => {
+    await signInAs('treinador');
+    expect(await cloud.privateReadClubs(true)).toEqual([]);
+    await setRules(OPEN_RULES);
+    await fs.setDoc(ref('system', 'dadosPrivados'), {
+      clubesLigados: [ORG],
+      clubesLeitura: [ORG, OFF],
+      updatedAt: Date.now()
+    });
+    await setRules(RULES_NOW);
+    expect(await cloud.privateReadClubs(true)).toEqual([ORG]);
+  });
+
+  it("a coach reads its team's private copies (live ones only)", async () => {
+    await signInAs('treinador');
+    const records = await firstRead(ORG, ['eqA']);
+    expect([...records.keys()].sort()).toEqual(['pcontact__eqA__p1', 'peval__eqA__p1', 'pnotes__eqA__p1']);
+    expect(records.get('pcontact__eqA__p1')!.data.phone).toBe('939999999');
+  });
+
+  it("a director reads them too; staff and other teams' copies are refused by the rules", async () => {
+    await signInAs('diretor');
+    expect((await firstRead(ORG, ['eqA'])).size).toBe(3);
+    const privateOf = (teams: string[]) =>
+      fs.getDocs(fs.query(fs.collection(fb.db, 'club_workspace', ORG, 'private'), fs.where('teamId', 'in', teams)));
+    await expect(privateOf(['eqB'])).rejects.toMatchObject({ code: 'permission-denied' });
+    await signInAs('staff');
+    await expect(privateOf(['eqA'])).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+
+  it('only the platform Administrator switches the reading on or off', async () => {
+    await signInAs('treinador');
+    await expect(cloud.setPrivateReadClub(ORG, false)).rejects.toMatchObject({ code: 'permission-denied' });
+  });
+});
