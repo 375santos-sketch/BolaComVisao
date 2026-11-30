@@ -1,7 +1,16 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, Suspense } from 'react';
 import { forgetClubOnDevice, teamScopeOf, workspaceIdOf } from './lib/deviceCache';
 import { canPublishClubLibrary, isReadOnlyRole } from './lib/orgPermissions';
-import { hasPrivateData, readsPrivateData, stripPrivate } from './lib/privateRecords';
+import {
+  PRIVATE_KIND_LABEL,
+  hasPrivateData,
+  joinPrivateKeepingProfile,
+  keepUnwritablePrivate,
+  privateKindsFor,
+  readsPrivateData,
+  stripPrivate
+} from './lib/privateRecords';
+import type { LocalRecord } from './lib/recordSync';
 import { withInactiveAbsences } from './lib/inactiveAbsences';
 import { liveMatchOf } from './lib/liveFollow';
 import { switchTeam } from './lib/teamSwitch';
@@ -259,6 +268,9 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const isRemoteSyncRef = useRef<boolean>(false);
+  // F3.5: whether this device reads the private copies, and the last ones read (see below)
+  const readPrivateRef = useRef(false);
+  const privateRecordsRef = useRef<Map<string, LocalRecord> | null>(null);
   const cloudSyncDebounceTimerRef = useRef<any>(null);
 
   // Theme first, then the club's colour on top (Definições → Clube)
@@ -386,7 +398,7 @@ export default function App() {
         }
       }
 
-      const updated: AppState = {
+      let updated: AppState = {
         ...prev,
         ...updates,
         ...(syncedTeams !== prev.teams ? { teams: syncedTeams } : {})
@@ -408,6 +420,19 @@ export default function App() {
         updates.staffUnavailability !== undefined ||
         updates.exerciseLibrary !== undefined ||
         updates.clubVjSessions !== undefined;
+
+      // F3.5: where the app reads the private copies, a change this role does not write is undone (it would vanish)
+      if (readPrivateRef.current && hasSubstantiveChanges && !isRemoteSyncRef.current) {
+        const kept = keepUnwritablePrivate(prev, updated, privateKindsFor(prev.currentUser));
+        if (kept.blocked.length) {
+          updated = kept.state;
+          const what = kept.blocked.map((k) => PRIVATE_KIND_LABEL[k]).join(' e ');
+          setTimeout(() => {
+            setToastMessage(`Não guardado: o seu papel no clube não muda ${what}.`);
+            setTimeout(() => setToastMessage(null), 4000);
+          }, 0);
+        }
+      }
 
       // Stamp local edits so an older cloud snapshot can never overwrite them (see the cloud listener below).
       if (hasSubstantiveChanges && !isRemoteSyncRef.current) {
@@ -608,6 +633,62 @@ export default function App() {
     setState(clean);
     saveAppState(clean);
   }, [hidePrivate, state]);
+  // F3.5: in the clubs switched on for reading, the members who read the private data take it from the private
+  // copies (joined into the athletes and games; the sport profile's values stay where a copy does not exist yet)
+  const readerMember = Boolean(authUid && state.currentUser?.orgId) && readsPrivateData(state.currentUser);
+  const [readClubs, setReadClubs] = useState<string[] | null>(null);
+  useEffect(() => {
+    if (!readerMember) return;
+    let gone = false;
+    import('./services/clubCloud')
+      .then((m) => m.privateReadClubs())
+      .then(
+        (clubs) => !gone && setReadClubs(clubs),
+        () => {}
+      );
+    return () => {
+      gone = true;
+    };
+  }, [readerMember, syncWorkspaceId]);
+  const readPrivate = readerMember && (readClubs || []).includes(syncWorkspaceId);
+  useEffect(() => {
+    readPrivateRef.current = readPrivate;
+    if (!readPrivate) privateRecordsRef.current = null;
+  }, [readPrivate]);
+  const privateScope = teamScopeOf(state.currentUser);
+  const privateTeamsKey = readPrivate
+    ? (state.teams || [])
+        .map((t) => t.id)
+        .filter((id) => id && (!privateScope || privateScope.includes(id)))
+        .sort()
+        .join(',')
+    : '';
+  useEffect(() => {
+    if (!readPrivate || !privateTeamsKey) return;
+    let gone = false;
+    let unsubscribe: () => void = () => {};
+    import('./services/clubCloud').then((m) => {
+      if (gone) return;
+      unsubscribe = m.subscribeToPrivateRecords(syncWorkspaceId, privateTeamsKey.split(','), (records) => {
+        privateRecordsRef.current = records;
+        const current = latestStateRef.current;
+        const joined = joinPrivateKeepingProfile(current, records);
+        if (joined === current || JSON.stringify(joined.teams) === JSON.stringify(current.teams)) return;
+        isRemoteSyncRef.current = true;
+        latestStateRef.current = joined;
+        setState(joined);
+        saveAppState(joined);
+        setTimeout(() => {
+          isRemoteSyncRef.current = false;
+        }, 500);
+      });
+    });
+    return () => {
+      gone = true;
+      unsubscribe();
+    };
+  }, [readPrivate, privateTeamsKey, syncWorkspaceId]);
+
   useEffect(() => {
     if (!state.currentUser || !state.currentUser.id || !authUid) return;
     const workspaceId = workspaceIdOf(state.currentUser);
@@ -618,7 +699,12 @@ export default function App() {
       isRemoteSyncRef.current = true;
       const merged: AppState = {
         // F3.2: a member who does not read the private data (staff) keeps none of it on the device
-        ...(hidePrivateRef.current ? stripPrivate(incoming) : incoming),
+        // F3.5: a member who reads them takes the private data from the private copies
+        ...(hidePrivateRef.current
+          ? stripPrivate(incoming)
+          : readPrivateRef.current && privateRecordsRef.current
+            ? joinPrivateKeepingProfile(incoming, privateRecordsRef.current)
+            : incoming),
         currentUser: latestStateRef.current.currentUser,
         syncInfo: {
           ...latestStateRef.current.syncInfo!,
